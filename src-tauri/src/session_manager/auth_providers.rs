@@ -10,7 +10,16 @@ impl SessionManager {
     #[cfg(target_os = "macos")]
     {
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "无效的账号 UUID".to_string())?;
-      let specs = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts).await?;
+      let mut specs =
+        platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone()).await?;
+      if specs.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(retried) =
+          platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts).await
+        {
+          specs = retried;
+        }
+      }
       return Ok(
         specs
           .into_iter()
