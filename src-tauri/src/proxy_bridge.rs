@@ -361,15 +361,60 @@ pub fn update_account_pool_route_if_present(
   };
 }
 
+fn resolve_system_proxy_for_host(target_host: &str, target_port: u16) -> Option<url::Url> {
+  let clean_host = target_host.trim().trim_matches(['[', ']']);
+  if clean_host.is_empty() {
+    return None;
+  }
+  let host_for_uri = if clean_host.contains(':') {
+    format!("[{clean_host}]")
+  } else {
+    clean_host.to_string()
+  };
+  let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+  let schemes: &[&str] = if target_port == 80 {
+    &["http", "https"]
+  } else {
+    &["https", "http"]
+  };
+  let matched = schemes.iter().find_map(|scheme| {
+    let uri_str = format!("{scheme}://{host_for_uri}:{target_port}/");
+    let uri = uri_str.parse().ok()?;
+    matcher.intercept(&uri)
+  })?;
+  let mut upstream = url::Url::parse(&matched.uri().to_string()).ok()?;
+  let basic = matched.basic_auth().and_then(|value| {
+    let encoded = value.to_str().ok()?.strip_prefix("Basic ")?;
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).ok()?).ok()
+  });
+  if let Some((username, password)) = matched
+    .raw_auth()
+    .or_else(|| basic.as_deref()?.split_once(':'))
+  {
+    upstream.set_username(username).ok()?;
+    upstream.set_password(Some(password)).ok()?;
+  }
+  Some(upstream)
+}
+
 pub async fn connect_proxied_tcp(
   proxy_url: Option<&url::Url>,
   target_host: &str,
   target_port: u16,
 ) -> Result<TcpStream, String> {
   let clean_host = target_host.trim_matches(['[', ']']);
-  let Some(upstream) = proxy_url else {
-    let addr = format!("{clean_host}:{target_port}");
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+  let host_port = if clean_host.contains(':') {
+    format!("[{clean_host}]:{target_port}")
+  } else {
+    format!("{clean_host}:{target_port}")
+  };
+  let system_proxy = if proxy_url.is_none() {
+    resolve_system_proxy_for_host(clean_host, target_port)
+  } else {
+    None
+  };
+  let Some(upstream) = proxy_url.or(system_proxy.as_ref()) else {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&host_port))
       .await
       .map_err(|_| "直连目标主机超时".to_string())?
       .map_err(|e| format!("直连目标主机失败: {e}"))?;
@@ -379,9 +424,7 @@ pub async fn connect_proxied_tcp(
 
   let effective = resolve_local_http_proxy(upstream)?;
   let mut stream = connect_upstream_tcp(&effective).await?;
-  let connect_req = format!(
-    "CONNECT {clean_host}:{target_port} HTTP/1.1\r\nHost: {clean_host}:{target_port}\r\n\r\n"
-  );
+  let connect_req = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n\r\n");
   stream
     .write_all(connect_req.as_bytes())
     .await
@@ -400,6 +443,7 @@ pub async fn connect_proxied_tcp(
   if !(200..300).contains(&code) {
     return Err(format!("代理拒绝 WebSocket CONNECT: {status_line}"));
   }
+  let _ = stream.set_nodelay(true);
   Ok(stream)
 }
 
